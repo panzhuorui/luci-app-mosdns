@@ -41,8 +41,13 @@ jobs:
         working-directory: source
         run: go test -race -count=1 ./plugin/executable/dual_selector
   build:
+    name: Build ${{ matrix.arch }} (OpenWrt 24.10)
     needs: test
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64_cortex-a53]
     steps:
       - uses: actions/checkout@v6
       - name: Build preparation
@@ -52,13 +57,13 @@ jobs:
       - name: Build MosDNS IPK
         uses: sbwml/openwrt-gh-action-sdk@go1.27
         env:
-          ARCH: x86_64-openwrt-24.10
+          ARCH: ${{ matrix.arch }}-openwrt-24.10
           FEEDNAME: packages_ci
           PACKAGES: mosdns
           NO_REFRESH_CHECK: true
       - name: Upload IPK
         uses: actions/upload-artifact@v4
         with:
-          name: mosdns-x86_64-openwrt-24.10
-          path: bin/packages/x86_64/packages_ci/mosdns_*.ipk
+          name: mosdns-${{ matrix.arch }}-openwrt-24.10
+          path: bin/packages/${{ matrix.arch }}/packages_ci/mosdns_*.ipk
           if-no-files-found: error
