@@ -1,0 +1,64 @@
+name: Custom MosDNS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - custom/dual-selector-cache
+    paths:
+      - 'mosdns/**'
+      - '.github/workflows/custom-mosdns.yml'
+  pull_request:
+    paths:
+      - 'mosdns/**'
+      - '.github/workflows/custom-mosdns.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Fetch and verify upstream source
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^PKG_VERSION:=//p' mosdns/Makefile)
+          hash=$(sed -n 's/^PKG_HASH:=//p' mosdns/Makefile)
+          curl -fsSL "https://codeload.github.com/IrineSistiana/mosdns/tar.gz/v${version}" -o source.tar.gz
+          echo "$hash  source.tar.gz" | sha256sum -c -
+          mkdir source
+          tar -xzf source.tar.gz --strip-components=1 -C source
+          for p in mosdns/patches/*.patch; do
+            patch --batch --forward --fuzz=0 -d source -p1 < "$p"
+          done
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: source/go.mod
+          cache-dependency-path: source/go.sum
+      - name: Test dual selector
+        working-directory: source
+        run: go test -race -count=1 ./plugin/executable/dual_selector
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build preparation
+        run: |
+          sed -i '/golang-package/a\
+          \tGO_PKG_DEFAULT_LDFLAGS:=-w -s -extldflags "-static"' mosdns/Makefile
+      - name: Build MosDNS IPK
+        uses: sbwml/openwrt-gh-action-sdk@go1.27
+        env:
+          ARCH: x86_64-openwrt-24.10
+          FEEDNAME: packages_ci
+          PACKAGES: mosdns
+          NO_REFRESH_CHECK: true
+      - name: Upload IPK
+        uses: actions/upload-artifact@v4
+        with:
+          name: mosdns-x86_64-openwrt-24.10
+          path: bin/packages/x86_64/packages_ci/mosdns_*.ipk
+          if-no-files-found: error
