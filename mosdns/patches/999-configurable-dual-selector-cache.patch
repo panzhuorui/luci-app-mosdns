@@ -1,0 +1,224 @@
+--- a/plugin/executable/dual_selector/dual_selector.go
++++ b/plugin/executable/dual_selector/dual_selector.go
+@@ -21,7 +21,10 @@
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"io"
++	"strconv"
++	"strings"
+ 	"time"
+ 
+ 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
+@@ -37,21 +40,42 @@
+ 	referenceWaitTimeout     = time.Millisecond * 500
+ 	defaultSubRoutineTimeout = time.Second * 5
+ 
+-	// TODO: Make cache configurable?
+ 	cacheSize       = 64 * 1024
+ 	cacheTlt        = time.Hour
+ 	cacheGcInterval = time.Minute
+ )
+ 
+ func init() {
+-	sequence.MustRegExecQuickSetup("prefer_ipv4", func(bq sequence.BQ, _ string) (any, error) {
+-		return NewPreferIpv4(bq), nil
++	sequence.MustRegExecQuickSetup("prefer_ipv4", func(bq sequence.BQ, args string) (any, error) {
++		return setupSelector(bq, dns.TypeA, args)
+ 	})
+-	sequence.MustRegExecQuickSetup("prefer_ipv6", func(bq sequence.BQ, _ string) (any, error) {
+-		return NewPreferIpv6(bq), nil
++	sequence.MustRegExecQuickSetup("prefer_ipv6", func(bq sequence.BQ, args string) (any, error) {
++		return setupSelector(bq, dns.TypeAAAA, args)
+ 	})
+ }
+ 
++// parseCacheTTL accepts an optional non-negative number of seconds.
++// An empty argument preserves the upstream default; zero disables caching.
++func parseCacheTTL(args string) (time.Duration, error) {
++	args = strings.TrimSpace(args)
++	if args == "" {
++		return cacheTlt, nil
++	}
++	n, err := strconv.ParseInt(args, 10, 64)
++	if err != nil || n < 0 || n > int64((1<<63-1)/time.Second) {
++		return 0, fmt.Errorf("dual_selector: invalid cache TTL %q (expected non-negative seconds)", args)
++	}
++	return time.Duration(n) * time.Second, nil
++}
++
++func setupSelector(bq sequence.BQ, prefer uint16, args string) (*Selector, error) {
++	ttl, err := parseCacheTTL(args)
++	if err != nil {
++		return nil, err
++	}
++	return newSelectorWithTTL(bq, prefer, ttl), nil
++}
++
+ var _ sequence.RecursiveExecutable = (*Selector)(nil)
+ var _ io.Closer = (*Selector)(nil)
+ 
+@@ -60,6 +84,7 @@
+ 	prefer uint16 // dns.TypeA or dns.TypeAAAA
+ 
+ 	preferTypOkCache *cache.Cache[key, bool]
++	cacheTTL         time.Duration
+ }
+ 
+ // Exec implements handler.Executable.
+@@ -82,15 +107,12 @@
+ 			return err
+ 		}
+ 
+-		if r := qCtx.R(); r != nil && msgAnsHasRR(r, s.prefer) {
+-			s.preferTypOkCache.Store(qName, true, time.Now().Add(cacheTlt))
+-		}
++		s.rememberPreferred(qName, qCtx.R())
+ 		return nil
+ 	}
+ 
+ 	// Qtype is not the preferred type.
+-	preferredTypOk, _, _ := s.preferTypOkCache.Get(qName)
+-	if preferredTypOk {
++	if s.hasCachedPreferred(qName) {
+ 		// We know that domain has preferred type so this qtype can be blocked
+ 		// right away.
+ 		r := dnsutils.GenEmptyReply(q, dns.RcodeSuccess)
+@@ -119,9 +141,10 @@
+ 			close(shouldPass)
+ 			return
+ 		}
+-		if r := qCtx.R(); r != nil && msgAnsHasRR(r, s.prefer) {
++		r := qCtx.R()
++		s.rememberPreferred(qName, r)
++		if r != nil && r.Rcode == dns.RcodeSuccess && msgAnsHasRR(r, s.prefer) {
+ 			// Target domain has preferred type.
+-			s.preferTypOkCache.Store(qName, true, time.Now().Add(cacheTlt))
+ 			close(shouldBlock)
+ 			return
+ 		}
+@@ -167,8 +190,31 @@
+ 	}
+ }
+ 
++func (s *Selector) hasCachedPreferred(qName key) bool {
++	if s.preferTypOkCache == nil {
++		return false
++	}
++	ok, _, _ := s.preferTypOkCache.Get(qName)
++	return ok
++}
++
++// A successful NODATA response (including CNAME-only) invalidates a
++// previous positive observation. Errors do not establish address support.
++func (s *Selector) rememberPreferred(qName key, r *dns.Msg) {
++	if s.preferTypOkCache == nil || r == nil || r.Rcode != dns.RcodeSuccess {
++		return
++	}
++	ok := msgAnsHasRR(r, s.prefer)
++	if !ok && !s.hasCachedPreferred(qName) {
++		return
++	}
++	s.preferTypOkCache.Store(qName, ok, time.Now().Add(s.cacheTTL))
++}
++
+ func (s *Selector) Close() error {
+-	s.preferTypOkCache.Close()
++	if s.preferTypOkCache != nil {
++		return s.preferTypOkCache.Close()
++	}
+ 	return nil
+ }
+ 
+@@ -181,14 +227,22 @@
+ }
+ 
+ func newSelector(bq sequence.BQ, preferType uint16) *Selector {
++	return newSelectorWithTTL(bq, preferType, cacheTlt)
++}
++
++func newSelectorWithTTL(bq sequence.BQ, preferType uint16, ttl time.Duration) *Selector {
+ 	if preferType != dns.TypeA && preferType != dns.TypeAAAA {
+ 		panic("dual_selector: invalid dns qtype")
+ 	}
+-	return &Selector{
+-		BQ:               bq,
+-		prefer:           preferType,
+-		preferTypOkCache: cache.New[key, bool](cache.Opts{Size: cacheSize, CleanerInterval: cacheGcInterval}),
++	s := &Selector{
++		BQ:       bq,
++		prefer:   preferType,
++		cacheTTL: ttl,
+ 	}
++	if ttl > 0 {
++		s.preferTypOkCache = cache.New[key, bool](cache.Opts{Size: cacheSize, CleanerInterval: cacheGcInterval})
++	}
++	return s
+ }
+ 
+ func msgAnsHasRR(m *dns.Msg, t uint16) bool {
+--- a/plugin/executable/dual_selector/dual_selector_test.go
++++ b/plugin/executable/dual_selector/dual_selector_test.go
+@@ -169,3 +169,61 @@
+ 		})
+ 	}
+ }
++
++func TestParseCacheTTL(t *testing.T) {
++	for _, tt := range []struct {
++		arg string
++		want time.Duration
++		bad bool
++	}{
++		{"", time.Hour, false},
++		{"0", 0, false},
++		{" 60 ", time.Minute, false},
++		{"-1", 0, true},
++		{"abc", 0, true},
++		{"9223372036854775807", 0, true},
++	} {
++		got, err := parseCacheTTL(tt.arg)
++		if (err != nil) != tt.bad || got != tt.want {
++			t.Errorf("parseCacheTTL(%q) = %v, %v", tt.arg, got, err)
++		}
++	}
++}
++
++func TestSelectorCachePolicy(t *testing.T) {
++	for _, preferred := range []uint16{dns.TypeA, dns.TypeAAAA} {
++		for _, ttl := range []time.Duration{0, time.Minute} {
++			s := newSelectorWithTTL(sequence.NewBQ(coremain.NewTestMosdnsWithPlugins(nil), zap.NewNop()), preferred, ttl)
++			t.Run(dns.TypeToString[preferred]+"/"+ttl.String(), func(t *testing.T) {
++				defer s.Close()
++				other := uint16(dns.TypeA)
++				if preferred == dns.TypeA {
++					other = dns.TypeAAAA
++				}
++				dual := &dummyNext{returnA: true, returnAAAA: true}
++				single := &dummyNext{returnA: other == dns.TypeA, returnAAAA: other == dns.TypeAAAA}
++				query := func(qtype uint16, upstream *dummyNext, want bool) {
++					t.Helper()
++					q := new(dns.Msg)
++					q.SetQuestion("changing.example.", qtype)
++					qc := query_context.NewContext(q)
++					cw := sequence.NewChainWalker([]*sequence.ChainNode{{E: upstream}}, nil)
++					if err := s.Exec(context.Background(), qc, cw); err != nil {
++						t.Fatal(err)
++					}
++					if got := msgAnsHasRR(qc.R(), qtype); got != want {
++						t.Fatalf("qtype %d: has reply = %v, want %v", qtype, got, want)
++					}
++				}
++				if (s.preferTypOkCache == nil) != (ttl == 0) {
++					t.Fatal("unexpected cache allocation")
++				}
++				query(preferred, dual, true)
++				query(other, dual, false)
++				query(other, single, ttl == 0)
++				query(preferred, single, false)
++				query(other, single, true)
++			})
++		}
++	}
++}
